@@ -72,56 +72,23 @@ pipeline {
                 }
             }
         }
-        stage('Deploiement MySQL') {
+        stage('Deploy with Docker Compose') {
             steps {
-                withCredentials([string(credentialsId: 'cd-mysql-root', variable: 'MYSQL_ROOT_PASSWORD'), usernamePassword(credentialsId: 'cd-mysql-app', usernameVariable: 'MYSQL_USER', passwordVariable: 'MYSQL_PASSWORD')]) {
-                    sh '''
-                        set -eu
-                        set +x
-                        docker network inspect cd-network >/dev/null 2>&1 || docker network create cd-network
-                        docker volume create cd-mysql-data
-                        if docker container inspect mysql >/dev/null 2>&1; then
-                          test "$(docker inspect -f '{{index .Config.Labels "atelier"}}' mysql)" = cd
-                          docker start mysql
-                        else
-                          docker run -d --name mysql --label atelier=cd \
-                            --network cd-network --restart unless-stopped \
-                            -e MYSQL_ROOT_PASSWORD -e MYSQL_USER -e MYSQL_PASSWORD \
-                            -e MYSQL_DATABASE=test_db -v cd-mysql-data:/var/lib/mysql mysql:8.0
-                        fi
-                        READY=0
-                        for i in $(seq 1 150); do
-                          if docker exec -e MYSQL_PWD="$MYSQL_PASSWORD" mysql \
-                            mysql -h 127.0.0.1 -u"$MYSQL_USER" test_db -e 'SELECT 1' >/dev/null 2>&1; then
-                            READY=1; break
-                          fi
-                          sleep 2
-                        done
-                        if [ "$READY" != 1 ]; then docker logs mysql; exit 1; fi
-                    '''
-                }
-            }
-        }
-        stage('Deploiement backend-app') {
-            steps {
-                withCredentials([usernamePassword(credentialsId: 'cd-registry', usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD'), usernamePassword(credentialsId: 'cd-mysql-app', usernameVariable: 'SPRING_DATASOURCE_USERNAME', passwordVariable: 'SPRING_DATASOURCE_PASSWORD')]) {
+                withCredentials([
+                    string(credentialsId: 'cd-mysql-root', variable: 'MYSQL_ROOT_PASSWORD'),
+                    usernamePassword(credentialsId: 'cd-mysql-app', usernameVariable: 'MYSQL_USER', passwordVariable: 'MYSQL_PASSWORD'),
+                    usernamePassword(credentialsId: 'cd-registry', usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')
+                ]) {
                     sh '''
                         set -eu
                         set +x
                         export DOCKER_CONFIG=$(mktemp -d)
                         trap 'rm -rf "$DOCKER_CONFIG"' EXIT
                         printf '%s' "$REGISTRY_PASSWORD" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
-                        if docker container inspect backend-app >/dev/null 2>&1; then
-                          test "$(docker inspect -f '{{index .Config.Labels "atelier"}}' backend-app)" = cd
-                          docker stop backend-app
-                          docker rm backend-app
-                        fi
-                        docker pull "$IMAGE"
-                        docker run -d --name backend-app --label atelier=cd \
-                          --network cd-network --restart unless-stopped -p 8084:8080 \
-                          -e JAVA_TOOL_OPTIONS=-Xmx384m \
-                          -e SPRING_DATASOURCE_URL=jdbc:mysql://mysql:3306/test_db \
-                          -e SPRING_DATASOURCE_USERNAME -e SPRING_DATASOURCE_PASSWORD "$IMAGE"
+                        docker compose config --quiet
+                        docker compose pull backend
+                        docker compose up -d
+                        docker compose ps
                     '''
                 }
             }
@@ -140,13 +107,17 @@ pipeline {
                     docker ps | tee docker-ps.txt
                     docker logs backend-app > backend-logs.txt 2>&1
                     cat backend-logs.txt
+                    docker logs mysql > mysql-logs.txt 2>&1
+                    tail -n 40 mysql-logs.txt
                     test "$READY" = 1
                     test "$(docker inspect -f '{{.State.Running}}' mysql)" = true
                     test "$(docker inspect -f '{{.State.Running}}' backend-app)" = true
                     grep -E 'Started .*Application' backend-logs.txt
+                    curl -fsS http://127.0.0.1:8084/v3/api-docs > openapi.json
+                    curl -fsS http://127.0.0.1:8084/swagger-ui/index.html > /dev/null
                     echo 'DEPLOIEMENT VALIDE : API /equipe/all HTTP 200'
                 '''
-                archiveArtifacts artifacts: 'docker-ps.txt,backend-logs.txt,api-response.json', fingerprint: true
+                archiveArtifacts artifacts: 'docker-ps.txt,backend-logs.txt,mysql-logs.txt,api-response.json,openapi.json', fingerprint: true
             }
         }
     }

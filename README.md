@@ -1,8 +1,6 @@
-# Spring Boot DevOps - Automatisation CD avec Jenkins
+# Spring Boot DevOps - Jenkins et Docker Compose
 
-Projet realise a partir du backend de l'atelier CI :
-https://github.com/Ahmedbenmansour16/devops-backend-jenkins
-
+Depot : https://github.com/Ahmedbenmansour16/spring-boot-devops
 Source pedagogique : https://github.com/Alaa-Rami/DevOps-AppGestionDesProjets
 
 ## Structure
@@ -12,84 +10,76 @@ spring-boot-devops/
 |-- src/
 |-- pom.xml
 |-- Dockerfile
+|-- docker-compose.yml
 |-- Jenkinsfile
 `-- README.md
 ```
 
-Les fichiers `.gitignore` et `.dockerignore` excluent les fichiers generes et limitent le contexte Docker.
+## Pipeline
 
-## Pipeline et exigences
+1. **Checkout** : recuperation de main depuis Git.
+2. **Build & Test Maven** : `mvn -B clean verify` avec une base MySQL temporaire isolee, supprimee a la fin des tests.
+3. **Docker Build** : construction de `backend-app:latest`, puis tag `localhost:5000/backend-app:latest`.
+4. **Docker Push** : publication au registre prive via les Credentials Jenkins.
+5. **Deploy with Docker Compose** : validation de la configuration, `docker compose pull backend`, puis **`docker compose up -d`**. Le backend attend que MySQL soit healthy.
+6. **Verification avec logs** : controle des conteneurs, requete HTTP sur `/equipe/all`, verification de Swagger et archivage des logs.
 
-1. **Checkout** : recuperation du depot Git par Jenkins (Pipeline script from SCM).
-2. **Build & Test Maven** : `mvn -B clean verify`, sans desactiver les tests. Une base MySQL temporaire isole les tests de la base deployee et est supprimee apres cette etape.
-3. **Docker Build** : construction de `backend-app:latest` avec le Dockerfile et le JAR `target/backend-1.0.0.jar`.
-4. **Docker Push** : tag `localhost:5000/backend-app:latest`, authentification via Jenkins Credentials et publication dans le registre prive.
-5. **Deploiement MySQL** : lancement du conteneur **mysql**, reseau `cd-network`, volume persistant `cd-mysql-data`. Attente d'une requete SQL reussie.
-6. **Deploiement backend-app** : arret puis suppression de l'ancien conteneur s'il existe, `docker pull`, puis `docker run --name backend-app`.
-7. **Verification avec logs** : `docker ps`, `docker logs backend-app`, verification des deux conteneurs et HTTP 200 sur `/equipe/all`.
+## Configuration
 
-## Environnement
+La VM Ubuntu est accessible sur `192.168.33.10`. Jenkins utilise les outils `JAVA_HOME` et `M2_HOME` et doit avoir acces a Docker et Docker Compose.
 
-- VM Ubuntu 22.04 : `192.168.33.10` ; Docker Engine et Maven installes.
-- Application compilee pour Java 17 ; image d'execution `eclipse-temurin:17-jre`.
-- Jenkins : http://192.168.33.10:8080/job/spring-boot-devops-cd/
-- API : http://192.168.33.10:8084/equipe/all
-- MySQL : `mysql:3306` dans le reseau Docker ; base `test_db`, utilisateur applicatif `devops`.
-- Le port MySQL n'est pas publie sur l'hote.
-
-## Registre prive et Credentials
-
-Le registre **Distribution registry:3** est heberge dans la VM, sur `https://localhost:5000`, avec TLS et authentification htpasswd. Le port est lie exclusivement a `127.0.0.1`. Il n'est pas un depot public Docker Hub. Le volume `cd-registry-data` conserve les images.
-
-Le certificat local est approuve par Docker via `/etc/docker/certs.d/localhost:5000/ca.crt`. Un acces anonyme doit renvoyer HTTP 401.
-
-Credentials Jenkins requis (leurs valeurs ne sont jamais stockees dans ce depot) :
-
-| ID | Type | Usage |
+| Credential Jenkins | Type | Usage |
 |---|---|---|
-| `cd-registry` | Username with password | Login, push et pull du registre prive |
-| `cd-mysql-root` | Secret text | Initialisation de MySQL |
-| `cd-mysql-app` | Username with password | Connexion applicative a MySQL |
+| cd-registry | Username with password | Push et pull du registre prive |
+| cd-mysql-root | Secret text | Initialisation MySQL |
+| cd-mysql-app | Username with password | Utilisateur applicatif MySQL |
 
-`docker login --password-stdin` utilise un dossier de configuration temporaire supprime en fin d'etape. Le backend utilise un compte MySQL dedie, pas root.
+Les secrets sont injectes par Jenkins et ne sont pas versionnes. Le registre Distribution est accessible sur `https://localhost:5000` dans la VM, avec TLS et authentification. Docker approuve son certificat via `/etc/docker/certs.d/localhost:5000/ca.crt`.
 
-Les outils Jenkins doivent etre nommes `JAVA_HOME` (JDK) et `M2_HOME` (Maven), conformement a la configuration de l'atelier CI. L'utilisateur du service Jenkins appartient au groupe `docker` ; redemarrer Jenkins apres ajout au groupe.
+Compose cree les conteneurs **mysql** et **backend-app** sur un reseau commun. La connexion utilise `jdbc:mysql://mysql:3306/test_db`. Le port MySQL n'est pas publie sur la VM. Le volume externe **cd-mysql-data** conserve les donnees de l'atelier precedent. Sur une nouvelle machine, creer ce volume avec `docker volume create cd-mysql-data`. Changer les variables MYSQL_PASSWORD ne change pas le mot de passe d'un compte deja initialise dans ce volume.
 
-## Reexecuter le pipeline
+## Execution et verification
 
-1. Demarrer la VM depuis PowerShell : `cd C:\Users\MSI\Vagrant\ubuntu`, puis `vagrant up`.
-2. Ouvrir Jenkins et le job `spring-boot-devops-cd`.
-3. Verifier SCM : ce depot, branche `main`, chemin `Jenkinsfile`.
-4. Cliquer sur **Build Now** et attendre **SUCCESS**.
-5. Consulter les resultats des tests et les artefacts `docker-ps.txt`, `backend-logs.txt`, `api-response.json`.
+Depuis Jenkins, ouvrir le job et cliquer sur **Build Now** :
+http://192.168.33.10:8080/job/spring-boot-devops-cd/
 
-Le registre et les Credentials doivent etre provisionnes avant la premiere execution sur une autre machine. Ce Jenkinsfile cible la VM pedagogique ; `localhost` designe cette VM. Ne pas changer les secrets MySQL sans mettre a jour les comptes deja enregistres dans le volume. Les conteneurs existants portant les noms cibles doivent appartenir a cet atelier (label `atelier=cd`).
-
-## Commandes Docker principales
+Pour un lancement manuel de Compose, fournir les trois variables MYSQL_ROOT_PASSWORD, MYSQL_USER et MYSQL_PASSWORD dans l'environnement ainsi que l'authentification Docker au registre. Ne pas les ecrire dans Git ni les afficher dans les captures.
 
 ```sh
-docker build -t backend-app:latest .
-docker tag backend-app:latest localhost:5000/backend-app:latest
-# Authentification effectuee dans Jenkins avec les Credentials :
-printf '%s' "$REGISTRY_PASSWORD" | docker login localhost:5000 -u "$REGISTRY_USER" --password-stdin
-docker push localhost:5000/backend-app:latest
-docker network create cd-network
-docker volume create cd-mysql-data
-# Les commandes docker run completes et les variables sont dans Jenkinsfile.
-docker stop backend-app
-docker rm backend-app
-docker pull localhost:5000/backend-app:latest
+docker compose config --quiet
+docker compose pull backend
+docker compose up -d
 docker ps
 docker logs backend-app
-curl -i http://127.0.0.1:8084/equipe/all
+docker logs mysql
 ```
 
-## Livrables
+Les artefacts Jenkins contiennent `docker-ps.txt`, `backend-logs.txt`, `mysql-logs.txt`, `api-response.json` et `openapi.json`.
 
-Le depot contient les sources, le POM, le Dockerfile, le Jenkinsfile et ce README. Le rapport PDF accompagne le depot avec les etapes, les commandes et des captures reelles : pipeline SUCCESS, conteneurs `mysql`/`backend-app`, logs de demarrage Spring Boot.
+## Test fonctionnel Swagger
+
+Ouvrir http://192.168.33.10:8084/swagger-ui/index.html.
+
+1. Ouvrir `POST /equipe/add`, cliquer **Try it out**.
+2. Envoyer `{"nom":"Equipe test Compose","specialite":"DevOps"}`.
+3. Verifier la reponse HTTP 200 et l'identifiant attribue.
+4. Executer `GET /equipe/all` et retrouver cette equipe.
+5. Pour confirmer directement l'ecriture en base :
+
+```sh
+docker exec mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u"$MYSQL_USER" test_db -e "SELECT id, nom, specialite FROM equipes;"'
+```
+
+## Captures pour le rendu
+
+- Jenkins : build SUCCESS et stage Deploy with Docker Compose termine.
+- Docker : `docker ps` avec mysql et backend-app en cours d'execution.
+- Logs backend : ligne Started ... Application.
+- Logs MySQL : ready for connections sur le port 3306.
+- Swagger : endpoint execute, code HTTP 200 et resultat visible.
 
 ## References
 
+- https://docs.docker.com/compose/how-tos/startup-order/
+- https://springdoc.org/
 - https://www.jenkins.io/doc/pipeline/steps/credentials-binding/
-- https://distribution.github.io/distribution/about/deploying/
-- https://docs.docker.com/engine/security/certificates/
